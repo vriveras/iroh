@@ -1318,6 +1318,14 @@ impl EndpointInner {
             .ok();
     }
 
+    /// Pings every connected relay server now; see [`crate::Endpoint::check_relay_connections`].
+    pub(crate) async fn check_relay_connections(&self) {
+        self.actor_sender
+            .send(ActorMessage::CheckRelayConnections)
+            .await
+            .ok();
+    }
+
     #[cfg(all(test, with_crypto_provider))]
     async fn force_network_change(&self, is_major: bool) {
         self.actor_sender
@@ -1403,6 +1411,8 @@ impl EndpointInner {
 #[allow(clippy::enum_variant_names)]
 enum ActorMessage {
     NetworkChange,
+    /// Ping every active relay connection, without the rest of a network change.
+    CheckRelayConnections,
     RelayMapChange,
     #[debug("ResolveRemote(..)")]
     ResolveRemote(
@@ -1816,6 +1826,9 @@ impl Actor {
         match msg {
             ActorMessage::NetworkChange => {
                 self.network_monitor.network_change().await.ok();
+            }
+            ActorMessage::CheckRelayConnections => {
+                self.transports_network_change.check_relay_connection();
             }
             ActorMessage::RelayMapChange => {
                 self.handle_relay_map_change();

@@ -1676,6 +1676,33 @@ impl Endpoint {
         self.inner.network_change().await;
     }
 
+    /// Checks the connections to the relay servers now.
+    ///
+    /// The endpoint pings each relay server it is connected to every 15 seconds, so a relay
+    /// connection that goes silent without closing (a black-holed route, a stalled relay) is
+    /// noticed only up to 15 seconds plus the pong timeout later. This sends a ping to every
+    /// connected relay server at once, the same check a major network change triggers, but
+    /// without the rebind, DNS reset and net report of a network change. A relay that does
+    /// not answer within the pong timeout (three times the last measured round-trip time,
+    /// between 0.5 and 5 seconds) is disconnected and redialed, and a lost home relay shows
+    /// in [`Self::home_relay_status`], so the endpoint can move its home to another relay.
+    ///
+    /// A connection whose local address is no longer one of this host's addresses is
+    /// redialed without a ping.
+    ///
+    /// Call it when the application suspects a relay, for example when a connection over a
+    /// relay path stops receiving. Each call sends one small ping per connected relay; rate
+    /// limit the calls. A relay connection that is still being dialed is not affected.
+    ///
+    /// If the endpoint is closed, this method does nothing.
+    pub async fn check_relay_connections(&self) {
+        if self.is_closed() {
+            debug!("Attempting to check the relay connections of a closed endpoint. Ignoring.");
+            return;
+        }
+        self.inner.check_relay_connections().await;
+    }
+
     // # Methods to update internal state.
 
     /// Sets the initial user-defined data to be published in Address Lookups for this endpoint.
@@ -4126,6 +4153,106 @@ mod tests {
         ep.close().await;
         let res = task.await.unwrap();
         assert!(res.is_ok());
+        Ok(())
+    }
+
+    /// Whether every home relay of `ep` is connected, and there is one.
+    fn home_relays_connected(ep: &Endpoint) -> bool {
+        let status = ep.home_relay_status().get();
+        !status.is_empty() && status.iter().all(|relay| relay.is_connected())
+    }
+
+    /// [`Endpoint::check_relay_connections`] pings a healthy relay without disturbing
+    /// it, and finds a relay that went silent without closing long before the periodic
+    /// 15 s relay ping would.
+    #[tokio::test]
+    #[traced_test]
+    async fn test_check_relay_connections_detects_a_silent_relay() -> Result {
+        let (_relay_map, _relay_url, server) = run_relay_server().await?;
+        let server_addr = server.https_addr().context("no https addr")?;
+        // A TCP proxy in front of the relay that forwards every connection until frozen,
+        // then holds all sockets, old and new, open without forwarding: a black-holed
+        // relay.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let proxy_url: RelayUrl = format!("https://{}", listener.local_addr()?)
+            .parse()
+            .unwrap();
+        let (freeze_tx, freeze_rx) = tokio::sync::watch::channel(false);
+        let proxy = tokio::spawn(async move {
+            let mut links = tokio::task::JoinSet::new();
+            while let Ok((mut client, _)) = listener.accept().await {
+                let mut freeze = freeze_rx.clone();
+                links.spawn(async move {
+                    if !*freeze.borrow() {
+                        let mut server = tokio::net::TcpStream::connect(server_addr).await?;
+                        tokio::select! {
+                            _ = tokio::io::copy_bidirectional(&mut client, &mut server) => {}
+                            _ = freeze.wait_for(|frozen| *frozen) => {}
+                        }
+                        std::future::pending::<()>().await;
+                        drop(server);
+                    }
+                    std::future::pending::<()>().await;
+                    drop(client);
+                    Ok::<_, io::Error>(())
+                });
+            }
+        });
+        let _proxy = n0_future::task::AbortOnDropHandle::new(proxy);
+
+        let ep = Endpoint::builder(presets::Minimal)
+            .relay_mode(RelayMode::Custom(RelayMap::from(RelayConfig::new(
+                proxy_url, None,
+            ))))
+            .ca_tls_config(CaTlsConfig::insecure_skip_verify())
+            .bind()
+            .await?;
+        tokio::time::timeout(Duration::from_secs(5), ep.online())
+            .await
+            .std_context("waiting for endpoint to come online")?;
+        assert!(home_relays_connected(&ep));
+
+        // A healthy relay answers the ping: the connection stays.
+        ep.check_relay_connections().await;
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(home_relays_connected(&ep), "a healthy relay was dropped");
+
+        // Silence alone is not noticed before the periodic ping (15 s).
+        freeze_tx.send(true).ok();
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert!(
+            home_relays_connected(&ep),
+            "silent relay seen without a check"
+        );
+
+        // The check finds it within the pong timeout (at most 5 s).
+        let started = Instant::now();
+        ep.check_relay_connections().await;
+        let mut status = ep.home_relay_status().stream();
+        tokio::time::timeout(Duration::from_secs(8), async {
+            while let Some(relays) = status.next().await {
+                if !relays.is_empty() && relays.iter().all(|relay| !relay.is_connected()) {
+                    return;
+                }
+            }
+        })
+        .await
+        .std_context("silent relay still connected after the check")?;
+        info!(elapsed = ?started.elapsed(), "silent relay dropped after the check");
+        assert!(!home_relays_connected(&ep));
+
+        ep.close().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[traced_test]
+    async fn test_check_relay_connections_on_a_closed_endpoint_is_a_no_op() -> Result {
+        let ep = Endpoint::bind(presets::Minimal).await?;
+        ep.close().await;
+        tokio::time::timeout(Duration::from_secs(1), ep.check_relay_connections())
+            .await
+            .std_context("check on a closed endpoint did not return")?;
         Ok(())
     }
 
