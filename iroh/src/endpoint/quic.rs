@@ -86,11 +86,45 @@ use tracing::warn;
 
 use crate::socket::{
     HEARTBEAT_INTERVAL, MAX_MULTIPATH_PATHS, MAX_QNT_ADDRESSES, PATH_MAX_IDLE_TIMEOUT,
+    relay_path_idle_timeout,
 };
 
 /// Builder for a [`QuicTransportConfig`].
 #[derive(Debug, Clone)]
-pub struct QuicTransportConfigBuilder(noq::TransportConfig);
+pub struct QuicTransportConfigBuilder(noq::TransportConfig, RelayPathIdle);
+
+/// What the relay-path idle timeout is derived from.
+#[derive(Debug, Clone, Copy, Default)]
+struct RelayPathIdle {
+    /// The connection idle timeout set through
+    /// [`QuicTransportConfigBuilder::max_idle_timeout`], `None` if not set or infinite.
+    max_idle: Option<Duration>,
+    /// Set through [`QuicTransportConfigBuilder::relay_path_max_idle_timeout`].
+    explicit: Option<Duration>,
+}
+
+impl RelayPathIdle {
+    fn resolve(self) -> Duration {
+        self.explicit
+            .unwrap_or_else(|| relay_path_idle_timeout(self.max_idle))
+    }
+}
+
+/// The duration of an [`IdleTimeout`], which has no accessor: it orders as its
+/// millisecond count, so search that.
+fn idle_timeout_duration(value: IdleTimeout) -> Duration {
+    let (mut low, mut high) = (0u64, VarInt::MAX.into_inner());
+    while low < high {
+        let mid = low + (high - low) / 2;
+        let probe = IdleTimeout::from(VarInt::from_u64(mid).expect("mid is below VarInt::MAX"));
+        if probe < value {
+            low = mid + 1;
+        } else {
+            high = mid;
+        }
+    }
+    Duration::from_millis(low)
+}
 
 /// Parameters governing the core QUIC state machine
 ///
@@ -127,7 +161,7 @@ pub struct QuicTransportConfigBuilder(noq::TransportConfig);
 ///     .build();
 /// ```
 #[derive(Debug, Clone)]
-pub struct QuicTransportConfig(Arc<noq::TransportConfig>);
+pub struct QuicTransportConfig(Arc<noq::TransportConfig>, Duration);
 
 impl QuicTransportConfig {
     /// Returns a default [`QuicTransportConfigBuilder`] that allows customizing
@@ -147,6 +181,13 @@ impl QuicTransportConfig {
     pub(crate) fn to_inner_arc(&self) -> Arc<noq::TransportConfig> {
         self.0.clone()
     }
+
+    /// The idle timeout iroh gives every relay path once it opens.
+    ///
+    /// See [`QuicTransportConfigBuilder::relay_path_max_idle_timeout`].
+    pub(crate) fn relay_path_max_idle_timeout(&self) -> Duration {
+        self.1
+    }
 }
 
 impl QuicTransportConfigBuilder {
@@ -160,12 +201,12 @@ impl QuicTransportConfigBuilder {
         cfg.max_concurrent_multipath_paths(MAX_MULTIPATH_PATHS);
         cfg.max_remote_nat_traversal_addresses(MAX_QNT_ADDRESSES);
         cfg.server_handshake_migration(true);
-        Self(cfg)
+        Self(cfg, RelayPathIdle::default())
     }
 
     /// Builds a [`QuicTransportConfig`] from the builder.
     pub fn build(self) -> QuicTransportConfig {
-        QuicTransportConfig(Arc::new(self.0))
+        QuicTransportConfig(Arc::new(self.0), self.1.resolve())
     }
 
     /// Maximum number of incoming bidirectional streams that may be open concurrently.
@@ -209,8 +250,41 @@ impl QuicTransportConfigBuilder {
     /// # Ok(())
     /// # }
     /// ```
+    ///
+    /// Unless set with [`Self::relay_path_max_idle_timeout`], the idle timeout of relay
+    /// paths follows this value: `max(30s, value + 10s)`, and 30s without a value.
     pub fn max_idle_timeout(mut self, value: Option<IdleTimeout>) -> Self {
         self.0.max_idle_timeout(value);
+        self.1.max_idle = value.map(idle_timeout_duration);
+        self
+    }
+
+    /// Sets the idle timeout of relay paths.
+    ///
+    /// iroh gives every relay path a longer idle timeout than other paths, because the
+    /// relay actor reconnects transparently after network changes or relay restarts. By
+    /// default it is derived from [`Self::max_idle_timeout`]:
+    /// `max(30s, max_idle_timeout + 10s)`, or 30s when no idle timeout was set. Then the
+    /// connection idle timer fires before a relay path idles out when every path is dark.
+    ///
+    /// A relay path idle timeout below the connection idle timeout lets the two sides of a
+    /// connection with two relay paths idle out different paths during an outage, which
+    /// can close the connection with `NO_VIABLE_PATH` (n0-computer/iroh#4668).
+    ///
+    /// This applies to the endpoint's transport config only; the per-connection override
+    /// of [`crate::endpoint::ConnectOptions::with_transport_config`] does not change it.
+    ///
+    /// Note: values below `PATH_MAX_IDLE_TIMEOUT` (15 seconds) are ignored and a warning is
+    /// logged.
+    pub fn relay_path_max_idle_timeout(mut self, timeout: Duration) -> Self {
+        if timeout < PATH_MAX_IDLE_TIMEOUT {
+            warn!(
+                "QuicTransportConfig::relay_path_max_idle_timeout must be at least {:?}, ignoring user supplied value",
+                PATH_MAX_IDLE_TIMEOUT
+            );
+            return self;
+        }
+        self.1.explicit = Some(timeout);
         self
     }
 
@@ -717,5 +791,96 @@ impl ServerConfigBuilder {
     pub fn set_time_source(mut self, time_source: Arc<dyn TimeSource>) -> Self {
         self.inner.time_source(time_source);
         self
+    }
+}
+
+#[cfg(test)]
+mod relay_path_idle_tests {
+    use std::time::Duration;
+
+    use super::{IdleTimeout, QuicTransportConfig, VarInt, idle_timeout_duration};
+    use crate::socket::{RELAY_PATH_MAX_IDLE_TIMEOUT, relay_path_idle_timeout};
+
+    fn secs(secs: u64) -> Duration {
+        Duration::from_secs(secs)
+    }
+
+    fn idle(secs: u64) -> Option<IdleTimeout> {
+        Some(
+            Duration::from_secs(secs)
+                .try_into()
+                .expect("in VarInt range"),
+        )
+    }
+
+    #[test]
+    fn relay_path_idle_follows_the_connection_idle_timeout() {
+        assert_eq!(RELAY_PATH_MAX_IDLE_TIMEOUT, secs(30));
+        assert_eq!(relay_path_idle_timeout(None), secs(30));
+        assert_eq!(relay_path_idle_timeout(Some(Duration::ZERO)), secs(30));
+        assert_eq!(relay_path_idle_timeout(Some(secs(10))), secs(30));
+        assert_eq!(relay_path_idle_timeout(Some(secs(19))), secs(30));
+        assert_eq!(relay_path_idle_timeout(Some(secs(20))), secs(30));
+        assert_eq!(relay_path_idle_timeout(Some(secs(21))), secs(31));
+        assert_eq!(relay_path_idle_timeout(Some(secs(60))), secs(70));
+        assert_eq!(relay_path_idle_timeout(Some(secs(300))), secs(310));
+        assert_eq!(relay_path_idle_timeout(Some(Duration::MAX)), Duration::MAX);
+    }
+
+    #[test]
+    fn idle_timeout_duration_reads_back_the_milliseconds() {
+        for millis in [0, 1, 999, 30_000, 60_000, 300_000] {
+            let value = IdleTimeout::from(VarInt::from_u64(millis).unwrap());
+            assert_eq!(idle_timeout_duration(value), Duration::from_millis(millis));
+        }
+        let max = IdleTimeout::from(VarInt::MAX);
+        assert_eq!(
+            idle_timeout_duration(max),
+            Duration::from_millis(VarInt::MAX.into_inner())
+        );
+    }
+
+    #[test]
+    fn builder_derives_the_relay_path_idle_timeout() {
+        let default = QuicTransportConfig::default();
+        assert_eq!(default.relay_path_max_idle_timeout(), secs(30));
+
+        let derived = QuicTransportConfig::builder()
+            .max_idle_timeout(idle(60))
+            .build();
+        assert_eq!(derived.relay_path_max_idle_timeout(), secs(70));
+
+        let short = QuicTransportConfig::builder()
+            .max_idle_timeout(idle(10))
+            .build();
+        assert_eq!(short.relay_path_max_idle_timeout(), secs(30));
+
+        let infinite = QuicTransportConfig::builder()
+            .max_idle_timeout(idle(60))
+            .max_idle_timeout(None)
+            .build();
+        assert_eq!(infinite.relay_path_max_idle_timeout(), secs(30));
+    }
+
+    #[test]
+    fn explicit_relay_path_idle_timeout_wins() {
+        let pinned = QuicTransportConfig::builder()
+            .relay_path_max_idle_timeout(secs(30))
+            .max_idle_timeout(idle(60))
+            .build();
+        assert_eq!(pinned.relay_path_max_idle_timeout(), secs(30));
+
+        let longer = QuicTransportConfig::builder()
+            .max_idle_timeout(idle(60))
+            .relay_path_max_idle_timeout(secs(120))
+            .build();
+        assert_eq!(longer.relay_path_max_idle_timeout(), secs(120));
+
+        // Below the sanity bound: ignored, the derived value stays.
+        let ignored = QuicTransportConfig::builder()
+            .max_idle_timeout(idle(60))
+            .relay_path_max_idle_timeout(secs(3))
+            .build();
+        assert_eq!(ignored.relay_path_max_idle_timeout(), secs(70));
     }
 }

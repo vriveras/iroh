@@ -5,6 +5,7 @@ use std::{
     net::SocketAddr,
     sync::Arc,
     task::{Context, Poll, Waker, ready},
+    time::Duration,
 };
 
 use iroh_base::{CustomAddr, EndpointAddr, EndpointId, RelayUrl};
@@ -195,6 +196,8 @@ struct Tasks {
     poll_cleanup_waker: Option<Waker>,
     /// The path selector used by all [`RemoteStateActor`]s spawned by this map.
     path_selector: Arc<dyn PathSelector>,
+    /// The idle timeout every relay path gets once it opens.
+    relay_path_idle: Duration,
     /// The tracing span for this endpoint, to be used as parent span for `RemoteStateActor` tasks.
     span: Span,
 }
@@ -207,6 +210,7 @@ impl RemoteMap {
         address_lookup: address_lookup::AddressLookupServices,
         shutdown_token: CancellationToken,
         path_selector: Arc<dyn PathSelector>,
+        relay_path_idle: Duration,
         span: Span,
     ) -> Self {
         Self {
@@ -220,6 +224,7 @@ impl RemoteMap {
                 tasks: Default::default(),
                 poll_cleanup_waker: None,
                 path_selector,
+                relay_path_idle,
                 span,
             },
         }
@@ -382,6 +387,7 @@ impl Tasks {
             self.metrics.clone(),
             self.address_lookup.clone(),
             self.path_selector.clone(),
+            self.relay_path_idle,
         )
         .start(
             initial_msgs,
@@ -594,6 +600,7 @@ mod tests {
             address_lookup::AddressLookupServices::default(),
             shutdown_token.clone(),
             Arc::new(BiasedRttPathSelector::default()),
+            crate::socket::RELAY_PATH_MAX_IDLE_TIMEOUT,
             Span::none(),
         );
         let guards = (watchable, shutdown_token.clone().drop_guard());

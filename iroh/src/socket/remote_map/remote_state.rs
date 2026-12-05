@@ -35,7 +35,7 @@ use crate::{
     address_lookup::{AddressLookupFailed, AddressLookupServices, Item as AddressLookupItem},
     endpoint::DirectAddr,
     socket::{
-        Metrics as SocketMetrics, RELAY_PATH_MAX_IDLE_TIMEOUT,
+        Metrics as SocketMetrics,
         remote_map::remote_state::path_watcher::PathStateSender,
         transports::{self, OwnedTransmit, TransportsSender},
     },
@@ -172,6 +172,9 @@ struct State {
 
     /// The path selector used to pick the preferred path among the candidates.
     path_selector: Arc<dyn PathSelector>,
+
+    /// The idle timeout every relay path gets once it opens.
+    relay_path_idle: Duration,
 }
 
 impl RemoteStateActor {
@@ -183,6 +186,7 @@ impl RemoteStateActor {
         metrics: Arc<SocketMetrics>,
         address_lookup: AddressLookupServices,
         path_selector: Arc<dyn PathSelector>,
+        relay_path_idle: Duration,
     ) -> Self {
         Self {
             connections: FxHashMap::default(),
@@ -203,6 +207,7 @@ impl RemoteStateActor {
                 pending_open_paths: VecDeque::new(),
                 address_lookup_stream: None,
                 path_selector,
+                relay_path_idle,
             },
         }
     }
@@ -992,7 +997,7 @@ impl State {
     /// It configures the path with the correct path status (see [`Self::set_path_status`]),
     /// and applies path-type-specific settings:
     /// Relay paths get a longer idle timeout to accommodate transparent reconnection
-    /// by the relay actor (see [`RELAY_PATH_MAX_IDLE_TIMEOUT`]).
+    /// by the relay actor (see [`crate::socket::relay_path_idle_timeout`]).
     fn register_and_configure_path(
         &mut self,
         conn_id: ConnId,
@@ -1012,7 +1017,7 @@ impl State {
         );
         conn_state.add_open_path(network_path.clone(), path.id(), &self.metrics);
         if network_path.is_relay()
-            && let Err(e) = path.set_max_idle_timeout(Some(RELAY_PATH_MAX_IDLE_TIMEOUT))
+            && let Err(e) = path.set_max_idle_timeout(Some(self.relay_path_idle))
         {
             debug!(?e, "failed to set relay path idle timeout");
         }

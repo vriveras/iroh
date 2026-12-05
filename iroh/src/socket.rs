@@ -124,9 +124,34 @@ pub(crate) const PATH_MAX_IDLE_TIMEOUT: Duration = Duration::from_secs(15);
 /// 5-15s, during which no relay traffic flows. Once the interface recovers, the relay
 /// actor reconnects (DNS + TCP + TLS + WebSocket upgrade), which adds another 1-2s.
 ///
-/// Set to match the connection-level idle timeout (30s) so the relay path survives
-/// as long as the connection itself.
+/// Set to match the default connection-level idle timeout (30s) so the relay path
+/// survives as long as the connection itself. It is the floor: a longer configured
+/// connection idle timeout raises it, see [`relay_path_idle_timeout`].
 pub(crate) const RELAY_PATH_MAX_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// How much longer than the connection idle timeout a relay path may stay idle.
+///
+/// Two [`HEARTBEAT_INTERVAL`]s: a path's last receive trails the connection's last
+/// receive by at most one per-path keep-alive plus a PTO.
+pub(crate) const RELAY_PATH_IDLE_MARGIN: Duration =
+    Duration::from_secs(2 * HEARTBEAT_INTERVAL.as_secs());
+
+/// The relay-path idle timeout for a connection idle timeout of `max_idle`.
+///
+/// This is `max(RELAY_PATH_MAX_IDLE_TIMEOUT, max_idle + RELAY_PATH_IDLE_MARGIN)`, so that
+/// when every path goes dark the connection idle timer fires before any relay path idles
+/// out. Otherwise each side can idle out a different relay path, and the side whose last
+/// path the peer abandons closes with `NO_VIABLE_PATH` (n0-computer/iroh#4668).
+///
+/// Without a connection idle timeout (`None` or zero) it is [`RELAY_PATH_MAX_IDLE_TIMEOUT`].
+pub(crate) fn relay_path_idle_timeout(max_idle: Option<Duration>) -> Duration {
+    match max_idle {
+        Some(idle) if !idle.is_zero() => {
+            RELAY_PATH_MAX_IDLE_TIMEOUT.max(idle.saturating_add(RELAY_PATH_IDLE_MARGIN))
+        }
+        _ => RELAY_PATH_MAX_IDLE_TIMEOUT,
+    }
+}
 
 /// Maximum number of concurrent QUIC multipath paths per connection.
 ///
@@ -978,6 +1003,7 @@ impl EndpointInner {
                 address_lookup.clone(),
                 shutdown_token.child_token(),
                 path_selector,
+                static_config.transport_config.relay_path_max_idle_timeout(),
                 span.clone(),
             )
         };
