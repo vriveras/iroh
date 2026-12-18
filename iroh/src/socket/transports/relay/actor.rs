@@ -994,6 +994,61 @@ pub(crate) struct Config {
     /// Per-relay configuration. Consulted when starting a connection to
     /// look up the auth token and any future per-relay options.
     pub relay_map: RelayMap,
+    /// The auth token of each relay, kept after the relay leaves `relay_map`.
+    pub auth_tokens: RelayAuthTokens,
+}
+
+/// The latest auth token of every relay put into the endpoint's relay map,
+/// kept when the relay is removed from the map (mesh fork patch F4).
+///
+/// A relay connection takes its token when it starts. A relay that was
+/// removed from the map is still dialled when a remote endpoint names it as
+/// its home relay, and without its token the dial is refused by a relay that
+/// requires one. The token only ever goes to the relay URL it was configured
+/// for. [`Endpoint::insert_relay`] replaces it, and an insert without a token
+/// clears it.
+///
+/// Holds one entry per relay URL ever inserted with a token. Its `Debug`
+/// shows the URLs only, never a token.
+///
+/// [`Endpoint::insert_relay`]: crate::Endpoint::insert_relay
+#[derive(Clone, Default)]
+pub(crate) struct RelayAuthTokens(Arc<std::sync::RwLock<BTreeMap<RelayUrl, String>>>);
+
+impl RelayAuthTokens {
+    /// The tokens of the relays in `map`.
+    pub(crate) fn from_map(map: &RelayMap) -> Self {
+        let tokens = Self::default();
+        for config in map.relays::<Vec<_>>() {
+            tokens.update(&config.url, config.auth_token.as_deref());
+        }
+        tokens
+    }
+
+    /// Records `url`'s token from its new relay map entry: `None` clears it.
+    pub(crate) fn update(&self, url: &RelayUrl, token: Option<&str>) {
+        let mut tokens = self.0.write().expect("poisoned");
+        match token {
+            Some(token) => {
+                tokens.insert(url.clone(), token.to_string());
+            }
+            None => {
+                tokens.remove(url);
+            }
+        }
+    }
+
+    pub(crate) fn get(&self, url: &RelayUrl) -> Option<String> {
+        self.0.read().expect("poisoned").get(url).cloned()
+    }
+}
+
+impl std::fmt::Debug for RelayAuthTokens {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_set()
+            .entries(self.0.read().expect("poisoned").keys())
+            .finish()
+    }
 }
 
 /// Connection state of the home relay.
@@ -1386,14 +1441,19 @@ impl RelayActor {
         }
     }
 
+    /// The token a new connection to `url` presents: the one in the relay map,
+    /// else the one `url` had when it was last in the map (patch F4).
+    fn auth_token(&self, url: &RelayUrl) -> Option<String> {
+        match self.config.relay_map.get(url) {
+            Some(config) => config.auth_token.clone(),
+            None => self.config.auth_tokens.get(url),
+        }
+    }
+
     fn start_active_relay(&mut self, url: RelayUrl) -> ActiveRelayHandle {
         debug!(?url, "Adding relay connection");
 
-        let auth_token = self
-            .config
-            .relay_map
-            .get(&url)
-            .and_then(|cfg| cfg.auth_token.clone());
+        let auth_token = self.auth_token(&url);
         let connection_opts = RelayConnectionOptions {
             secret_key: self.config.secret_key.clone(),
             #[cfg(not(wasm_browser))]
@@ -1579,6 +1639,74 @@ mod tests {
     };
     use crate::{dns::DnsResolver, metrics::SocketMetrics, test_utils};
 
+    fn relay_actor(relay_map: RelayMap, auth_tokens: super::RelayAuthTokens) -> RelayActor {
+        let (relay_datagram_recv_queue, _recv_rx) = mpsc::channel(1);
+        let config = Config {
+            my_relay: Default::default(),
+            secret_key: SecretKey::from_bytes(&[0u8; 32]),
+            dns_resolver: DnsResolver::new(),
+            proxy_url: None,
+            ipv6_reported: Arc::new(AtomicBool::new(false)),
+            tls_config: CaTlsConfig::insecure_skip_verify()
+                .client_config(default_provider())
+                .expect("infallible"),
+            metrics: Default::default(),
+            relay_map,
+            auth_tokens,
+        };
+        RelayActor::new(config, relay_datagram_recv_queue, CancellationToken::new())
+    }
+
+    /// Patch F4: a connection to a relay that left the relay map presents
+    /// the token the relay had in the map; an entry in the map always wins,
+    /// even one without a token.
+    #[test]
+    fn a_relay_out_of_the_map_keeps_its_auth_token() -> Result {
+        let in_map: RelayUrl = "https://in-map.example".parse()?;
+        let tokenless: RelayUrl = "https://tokenless.example".parse()?;
+        let removed: RelayUrl = "https://removed.example".parse()?;
+        let unknown: RelayUrl = "https://unknown.example".parse()?;
+        let relay_map: RelayMap = [
+            iroh_relay::RelayConfig::new(in_map.clone(), None).with_auth_token("map-token"),
+            iroh_relay::RelayConfig::new(tokenless.clone(), None),
+        ]
+        .into_iter()
+        .collect();
+        let tokens = super::RelayAuthTokens::default();
+        tokens.update(&in_map, Some("old-token"));
+        tokens.update(&tokenless, Some("old-token"));
+        tokens.update(&removed, Some("kept-token"));
+        let actor = relay_actor(relay_map, tokens);
+        assert_eq!(actor.auth_token(&in_map).as_deref(), Some("map-token"));
+        assert_eq!(actor.auth_token(&tokenless), None);
+        assert_eq!(actor.auth_token(&removed).as_deref(), Some("kept-token"));
+        assert_eq!(actor.auth_token(&unknown), None);
+        Ok(())
+    }
+
+    #[test]
+    fn relay_auth_tokens_follow_the_map_and_never_show_a_token() -> Result {
+        let first: RelayUrl = "https://first.example".parse()?;
+        let second: RelayUrl = "https://second.example".parse()?;
+        let relay_map: RelayMap = [
+            iroh_relay::RelayConfig::new(first.clone(), None).with_auth_token("s3cr3t-first"),
+            iroh_relay::RelayConfig::new(second.clone(), None),
+        ]
+        .into_iter()
+        .collect();
+        let tokens = super::RelayAuthTokens::from_map(&relay_map);
+        assert_eq!(tokens.get(&first).as_deref(), Some("s3cr3t-first"));
+        assert_eq!(tokens.get(&second), None);
+        tokens.update(&second, Some("s3cr3t-second"));
+        assert_eq!(tokens.get(&second).as_deref(), Some("s3cr3t-second"));
+        let shown = format!("{tokens:?}");
+        assert!(shown.contains("first.example"), "{shown}");
+        assert!(!shown.contains("s3cr3t"), "{shown}");
+        tokens.update(&first, None);
+        assert_eq!(tokens.get(&first), None);
+        Ok(())
+    }
+
     /// Abort stands in for the runtime drop that triggers this in the wild:
     /// `join_next` yields a cancelled `JoinError` either way.
     #[tokio::test]
@@ -1596,6 +1724,7 @@ mod tests {
                 .expect("infallible"),
             metrics: Default::default(),
             relay_map: RelayMap::empty(),
+            auth_tokens: Default::default(),
         };
         let mut actor =
             RelayActor::new(config, relay_datagram_recv_queue, CancellationToken::new());
@@ -1763,6 +1892,7 @@ mod tests {
                 .expect("infallible"),
             metrics: Default::default(),
             relay_map: RelayMap::empty(),
+            auth_tokens: Default::default(),
         };
         let actor = RelayActor::new(config, datagram_recv_tx, CancellationToken::new());
         let (msg_tx, msg_rx) = mpsc::channel(128);

@@ -1008,6 +1008,10 @@ impl Endpoint {
 
     /// Removes the configuration from the [`RelayMap`] for the provided [`RelayUrl`].
     ///
+    /// The relay's auth token is kept: a connection to this relay, started because a remote
+    /// endpoint names it as its home relay, still presents it. Inserting the relay again
+    /// replaces the token, or clears it when the new configuration has none.
+    ///
     /// Returns any existing configuration if it exists. Will also return `None` if the endpoint is closed.
     pub async fn remove_relay(&self, relay: &RelayUrl) -> Option<Arc<RelayConfig>> {
         if self.is_closed() {
@@ -3481,6 +3485,31 @@ mod tests {
             .bind()
             .await?;
 
+        Ok(())
+    }
+
+    /// Patch F4: a relay removed from the relay map keeps its auth token, an insert
+    /// replaces it, and an insert without a token clears it.
+    #[tokio::test]
+    async fn a_removed_relay_keeps_its_auth_token() -> Result {
+        let url: RelayUrl = "http://127.0.0.1:1".parse()?;
+        let config = RelayConfig::new(url.clone(), None).with_auth_token("first");
+        let ep = Endpoint::builder(presets::Minimal)
+            .relay_mode(RelayMode::Custom(RelayMap::from(config)))
+            .bind()
+            .await?;
+        let token = || ep.inner.relay_auth_tokens.get(&url);
+        assert_eq!(token().as_deref(), Some("first"));
+        assert!(ep.remove_relay(&url).await.is_some());
+        assert_eq!(token().as_deref(), Some("first"));
+        let renewed = RelayConfig::new(url.clone(), None).with_auth_token("second");
+        ep.insert_relay(url.clone(), Arc::new(renewed)).await;
+        assert!(ep.remove_relay(&url).await.is_some());
+        assert_eq!(token().as_deref(), Some("second"));
+        let tokenless = RelayConfig::new(url.clone(), None);
+        ep.insert_relay(url.clone(), Arc::new(tokenless)).await;
+        assert_eq!(token(), None);
+        ep.close().await;
         Ok(())
     }
 

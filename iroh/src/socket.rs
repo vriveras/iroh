@@ -59,7 +59,7 @@ use url::Url;
 
 use self::{
     remote_map::{RemoteMap, RemoteStateMessage},
-    transports::{RelayActorConfig, Transports},
+    transports::{RelayActorConfig, RelayAuthTokens, Transports},
 };
 #[cfg(not(wasm_browser))]
 use crate::dns::DnsResolver;
@@ -391,6 +391,8 @@ pub(crate) struct Socket {
     #[cfg(not(wasm_browser))]
     dns_resolver: DnsResolver,
     relay_map: RelayMap,
+    /// Each relay's token, kept after the relay leaves `relay_map` (patch F4).
+    pub(crate) relay_auth_tokens: RelayAuthTokens,
 
     /// Optional Address Lookup
     address_lookup: address_lookup::AddressLookupServices,
@@ -943,6 +945,7 @@ impl EndpointInner {
             .unwrap_or_else(RelayMap::empty);
 
         let ipv6_reported = Arc::new(AtomicBool::new(false));
+        let relay_auth_tokens = RelayAuthTokens::from_map(&relay_map);
 
         let relay_actor_config = RelayActorConfig {
             my_relay: HomeRelayWatch::default(),
@@ -954,6 +957,7 @@ impl EndpointInner {
             tls_config: tls_config.clone(),
             metrics: metrics.socket.clone(),
             relay_map: relay_map.clone(),
+            auth_tokens: relay_auth_tokens.clone(),
         };
 
         let shutdown_state = ShutdownState::default();
@@ -1017,6 +1021,7 @@ impl EndpointInner {
             mapped_addrs: remote_map.mapped_addrs.clone(),
             address_lookup,
             relay_map: relay_map.clone(),
+            relay_auth_tokens,
             address_lookup_user_data: RwLock::new(address_lookup_user_data),
             configured_addrs: RwLock::new(configured_addrs),
             direct_addrs,
@@ -1263,6 +1268,8 @@ impl EndpointInner {
         relay: RelayUrl,
         endpoint: Arc<RelayConfig>,
     ) -> Option<Arc<RelayConfig>> {
+        self.relay_auth_tokens
+            .update(&relay, endpoint.auth_token.as_deref());
         let res = self.relay_map.insert(relay, endpoint);
         self.actor_sender
             .send(ActorMessage::RelayMapChange)
@@ -1271,6 +1278,7 @@ impl EndpointInner {
         res
     }
 
+    /// Keeps the relay's auth token for connections to it (patch F4).
     pub(crate) async fn remove_relay(&self, relay: &RelayUrl) -> Option<Arc<RelayConfig>> {
         let res = self.relay_map.remove(relay);
         self.actor_sender
