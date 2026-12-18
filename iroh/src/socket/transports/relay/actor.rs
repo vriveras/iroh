@@ -999,7 +999,7 @@ pub(crate) struct Config {
 }
 
 /// The latest auth token of every relay put into the endpoint's relay map,
-/// kept when the relay is removed from the map (mesh fork patch F4).
+/// kept when the relay is removed from the map (mesh fork patch "relay-auth-token retention").
 ///
 /// A relay connection takes its token when it starts. A relay that was
 /// removed from the map is still dialled when a remote endpoint names it as
@@ -1027,7 +1027,10 @@ impl RelayAuthTokens {
 
     /// Records `url`'s token from its new relay map entry: `None` clears it.
     pub(crate) fn update(&self, url: &RelayUrl, token: Option<&str>) {
-        let mut tokens = self.0.write().expect("poisoned");
+        let mut tokens = self
+            .0
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         match token {
             Some(token) => {
                 tokens.insert(url.clone(), token.to_string());
@@ -1039,14 +1042,23 @@ impl RelayAuthTokens {
     }
 
     pub(crate) fn get(&self, url: &RelayUrl) -> Option<String> {
-        self.0.read().expect("poisoned").get(url).cloned()
+        self.0
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(url)
+            .cloned()
     }
 }
 
 impl std::fmt::Debug for RelayAuthTokens {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_set()
-            .entries(self.0.read().expect("poisoned").keys())
+            .entries(
+                self.0
+                    .read()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .keys(),
+            )
             .finish()
     }
 }
@@ -1442,7 +1454,7 @@ impl RelayActor {
     }
 
     /// The token a new connection to `url` presents: the one in the relay map,
-    /// else the one `url` had when it was last in the map (patch F4).
+    /// else the one `url` had when it was last in the map (relay-auth-token retention).
     fn auth_token(&self, url: &RelayUrl) -> Option<String> {
         match self.config.relay_map.get(url) {
             Some(config) => config.auth_token.clone(),
@@ -1657,7 +1669,7 @@ mod tests {
         RelayActor::new(config, relay_datagram_recv_queue, CancellationToken::new())
     }
 
-    /// Patch F4: a connection to a relay that left the relay map presents
+    /// Relay-auth-token retention: a connection to a relay that left the relay map presents
     /// the token the relay had in the map; an entry in the map always wins,
     /// even one without a token.
     #[test]

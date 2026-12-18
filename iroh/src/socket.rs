@@ -391,7 +391,7 @@ pub(crate) struct Socket {
     #[cfg(not(wasm_browser))]
     dns_resolver: DnsResolver,
     relay_map: RelayMap,
-    /// Each relay's token, kept after the relay leaves `relay_map` (patch F4).
+    /// Each relay's token, kept after the relay leaves `relay_map` (relay-auth-token retention).
     pub(crate) relay_auth_tokens: RelayAuthTokens,
 
     /// Optional Address Lookup
@@ -1278,7 +1278,7 @@ impl EndpointInner {
         res
     }
 
-    /// Keeps the relay's auth token for connections to it (patch F4).
+    /// Keeps the relay's auth token for connections to it (relay-auth-token retention).
     pub(crate) async fn remove_relay(&self, relay: &RelayUrl) -> Option<Arc<RelayConfig>> {
         let res = self.relay_map.remove(relay);
         self.actor_sender

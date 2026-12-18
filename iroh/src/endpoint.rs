@@ -1010,7 +1010,11 @@ impl Endpoint {
     ///
     /// The relay's auth token is kept: a connection to this relay, started because a remote
     /// endpoint names it as its home relay, still presents it. Inserting the relay again
-    /// replaces the token, or clears it when the new configuration has none.
+    /// replaces the token, or clears it when the new configuration has none. To stop
+    /// presenting the token to a removed relay, clear it with
+    /// [`Self::set_kept_relay_auth_token`] (`None`).
+    ///
+    /// (Mesh fork, relay-auth-token retention: upstream Iroh forgets the token here.)
     ///
     /// Returns any existing configuration if it exists. Will also return `None` if the endpoint is closed.
     pub async fn remove_relay(&self, relay: &RelayUrl) -> Option<Arc<RelayConfig>> {
@@ -1018,6 +1022,16 @@ impl Endpoint {
             return None;
         }
         self.inner.remove_relay(relay).await
+    }
+
+    /// Sets the auth token kept for `relay` while it is out of the [`RelayMap`] (see
+    /// [`Self::remove_relay`]); `None` forgets it. A new connection to a relay in the map
+    /// still takes the map's token, and a running connection keeps the token it started
+    /// with. Does not change the relay map, so it triggers no net report.
+    ///
+    /// (Mesh fork, relay-auth-token retention; not in upstream Iroh.)
+    pub fn set_kept_relay_auth_token(&self, relay: &RelayUrl, token: Option<String>) {
+        self.inner.relay_auth_tokens.update(relay, token.as_deref());
     }
 
     /// Adds an external address on which this endpoint is directly reachable.
@@ -3488,7 +3502,7 @@ mod tests {
         Ok(())
     }
 
-    /// Patch F4: a relay removed from the relay map keeps its auth token, an insert
+    /// Relay-auth-token retention: a relay removed from the relay map keeps its auth token, an insert
     /// replaces it, and an insert without a token clears it.
     #[tokio::test]
     async fn a_removed_relay_keeps_its_auth_token() -> Result {
@@ -3508,6 +3522,13 @@ mod tests {
         assert_eq!(token().as_deref(), Some("second"));
         let tokenless = RelayConfig::new(url.clone(), None);
         ep.insert_relay(url.clone(), Arc::new(tokenless)).await;
+        assert_eq!(token(), None);
+        // Out of the map: the kept token is set and forgotten without a map change.
+        assert!(ep.remove_relay(&url).await.is_some());
+        ep.set_kept_relay_auth_token(&url, Some("renewed".into()));
+        assert_eq!(token().as_deref(), Some("renewed"));
+        assert!(ep.remove_relay(&url).await.is_none());
+        ep.set_kept_relay_auth_token(&url, None);
         assert_eq!(token(), None);
         ep.close().await;
         Ok(())
